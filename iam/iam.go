@@ -39,6 +39,8 @@ type IAMClaims struct {
 	IdempotencyKey string   `json:"idempotency_key"` // Key for idempotency
 	OwnerType      string   `json:"owner_type"`      // "customer", "partner", "tenant", "platform"
 	OwnerID        string   `json:"owner_id"`        // UUID del owner
+	IssuedAt       int64    `json:"iat,omitempty"`   // iat del token original (unix seconds); base del chequeo de revocación
+	ExpiresAt      int64    `json:"exp,omitempty"`   // exp del token original (unix seconds)
 
 	// Extended fields for v2 JWT with permissions system
 	Metadata map[string]interface{} `json:"-"` // Not serialized, used internally for assignments, etc.
@@ -425,6 +427,13 @@ func extractIAMClaimsFromRequest(c echo.Context) (*IAMClaims, error) {
 
 	if ownerType, ok := claims["owner_type"].(string); ok {
 		iamClaims.OwnerType = ownerType
+	}
+
+	if iat, err := claims.GetIssuedAt(); err == nil && iat != nil {
+		iamClaims.IssuedAt = iat.Unix()
+	}
+	if exp, err := claims.GetExpirationTime(); err == nil && exp != nil {
+		iamClaims.ExpiresAt = exp.Unix()
 	}
 
 	// Log detallado de todos los claims extraídos del token
@@ -825,8 +834,16 @@ func reissueJWTWithIdempotencyKey(originalClaims *IAMClaims, idempotencyKey stri
 		return "", fmt.Errorf("IAM_JWT_SIGNING_KEY not configured")
 	}
 
-	now := time.Now()
-	expiresAt := now.Add(time.Duration(ttlMinutes) * time.Minute)
+	// Conservar iat y exp del token original: el token re-emitido viaja a otros
+	// servicios y no debe esquivar una revocación (iat) ni extender la vida del token (exp).
+	issuedAt := time.Now().Unix()
+	if originalClaims.IssuedAt > 0 {
+		issuedAt = originalClaims.IssuedAt
+	}
+	expiresAt := time.Now().Add(time.Duration(ttlMinutes) * time.Minute).Unix()
+	if originalClaims.ExpiresAt > 0 {
+		expiresAt = originalClaims.ExpiresAt
+	}
 
 	// Crear claims JWT con el idempotency key actualizado
 	jwtClaims := jwt.MapClaims{
@@ -842,8 +859,8 @@ func reissueJWTWithIdempotencyKey(originalClaims *IAMClaims, idempotencyKey stri
 		"locale":          originalClaims.Locale,
 		"iss":             issuer,
 		"aud":             audience,
-		"iat":             now.Unix(),
-		"exp":             expiresAt.Unix(),
+		"iat":             issuedAt,
+		"exp":             expiresAt,
 		"idempotency_key": idempotencyKey,
 	}
 
@@ -936,6 +953,11 @@ func IAMAuthMiddleware(next echo.HandlerFunc) echo.HandlerFunc {
 				claims = googleClaims
 			} else {
 				fmt.Println("IAM Auth - [middleware] internal JWT succeeded")
+			}
+
+			// Revocación: el iat del token debe ser posterior a la marca de su usuario y de su dueño.
+			if handled, revErr := enforceTokenRevocation(c, claims); handled {
+				return revErr
 			}
 
 			var validateJWT = true

@@ -276,6 +276,8 @@ type TokenValidationResponse struct {
 	Email         string `json:"email"`
 	EmailVerified bool   `json:"email_verified"`
 	Disabled      bool   `json:"disabled"`
+	// PasswordUpdatedAt es el último cambio de contraseña en GIDP (zero si no aplica).
+	PasswordUpdatedAt time.Time `json:"password_updated_at"`
 }
 
 // makeRequest realiza una petición HTTP a la API de GIDP con retry automático
@@ -567,10 +569,11 @@ func (c *GIDPClient) ValidateIDToken(idToken string) (*TokenValidationResponse, 
 
 	var lookupResp struct {
 		Users []struct {
-			LocalID       string `json:"localId"`
-			Email         string `json:"email"`
-			EmailVerified bool   `json:"emailVerified"`
-			Disabled      bool   `json:"disabled"`
+			LocalID           string  `json:"localId"`
+			Email             string  `json:"email"`
+			EmailVerified     bool    `json:"emailVerified"`
+			Disabled          bool    `json:"disabled"`
+			PasswordUpdatedAt float64 `json:"passwordUpdatedAt"` // epoch en milisegundos
 		} `json:"users"`
 	}
 
@@ -599,12 +602,16 @@ func (c *GIDPClient) ValidateIDToken(idToken string) (*TokenValidationResponse, 
 		}
 	}
 
-	return &TokenValidationResponse{
+	response := &TokenValidationResponse{
 		UID:           user.LocalID,
 		Email:         user.Email,
 		EmailVerified: user.EmailVerified,
 		Disabled:      user.Disabled,
-	}, nil
+	}
+	if user.PasswordUpdatedAt > 0 {
+		response.PasswordUpdatedAt = time.UnixMilli(int64(user.PasswordUpdatedAt)).UTC()
+	}
+	return response, nil
 }
 
 // GetUserByUID obtiene información de un usuario en GIDP por su UID
