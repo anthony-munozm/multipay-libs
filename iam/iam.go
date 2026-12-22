@@ -7,7 +7,6 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"os"
 	"slices"
@@ -907,17 +906,15 @@ func IAMAuthMiddleware(next echo.HandlerFunc) echo.HandlerFunc {
 			"/api/transaction/healthz",
 			"/api/admin/iam/auth/request-set-password",
 			"/adaptersinpe/healthz",
-			"/api/admin/settings/redis/build",
 		}
 
 		iamCtx := &IAMContext{}
 
 		jwtRequired := GetJWTRequired()
 		pathExcluded := slices.Contains(excludeJWTPaths, c.Request().URL.Path)
-		bypassByIP := shouldBypassRequirePermDBByIP(c)
-		fmt.Printf("IAM Auth - [middleware] jwtRequired=%v pathExcluded=%v bypassByIP=%v\n", jwtRequired, pathExcluded, bypassByIP)
+		fmt.Printf("IAM Auth - [middleware] jwtRequired=%v pathExcluded=%v\n", jwtRequired, pathExcluded)
 
-		if !pathExcluded && jwtRequired && !bypassByIP {
+		if !pathExcluded && jwtRequired {
 			fmt.Println("IAM Auth - [middleware] auth required, starting token extraction")
 
 			currentIdempotencyKey := c.Request().Header.Get("Idempotency-Key")
@@ -1008,7 +1005,7 @@ func IAMAuthMiddleware(next echo.HandlerFunc) echo.HandlerFunc {
 			}
 
 		} else {
-			fmt.Println("IAM Auth - [middleware] auth skipped (excluded path, jwt not required, or IP bypass)")
+			fmt.Println("IAM Auth - [middleware] auth skipped (excluded path or jwt not required)")
 		}
 
 		// Agregar IAMContext al contexto de la request
@@ -1565,51 +1562,6 @@ func GetActiveAssignmentID(tokenClaims map[string]interface{}) string {
 
 // ===== REQUIRE PERM DB - MIDDLEWARE DE AUTORIZACIÓN =====
 
-// shouldBypassRequirePermDBByIP permite omitir la validación de permisos por IP.
-// Configuración mediante IAM_BYPASS_IPS:
-//   - Lista separada por comas
-//   - Soporta IP exacta (ej: 10.0.0.5) y CIDR (ej: 10.0.0.0/24)
-func shouldBypassRequirePermDBByIP(c echo.Context) bool {
-	bypassIPs := strings.TrimSpace(os.Getenv("IAM_BYPASS_IPS"))
-	fmt.Println("bypassIPs", bypassIPs)
-	if bypassIPs == "" {
-		return false
-	}
-
-	realIP := strings.TrimSpace(c.RealIP())
-	if realIP == "" {
-		return false
-	}
-
-	fmt.Println("realIP", realIP)
-
-	parsedRealIP := net.ParseIP(realIP)
-	if parsedRealIP == nil {
-		return false
-	}
-
-	for _, candidate := range strings.Split(bypassIPs, ",") {
-		candidate = strings.TrimSpace(candidate)
-		if candidate == "" {
-			continue
-		}
-
-		// Coincidencia exacta de IP
-		if candidate == realIP {
-			return true
-		}
-
-		// Coincidencia por rango CIDR
-		if strings.Contains(candidate, "/") {
-			if _, ipNet, err := net.ParseCIDR(candidate); err == nil && ipNet != nil && ipNet.Contains(parsedRealIP) {
-				return true
-			}
-		}
-	}
-
-	return false
-}
-
 // RequirePermDB valida que el usuario tenga el permiso requerido usando Redis cache
 // Esta función no requiere gorm.DB, solo usa Redis para consultar permisos sensibles
 // Parámetros:
@@ -1628,11 +1580,6 @@ func RequirePermDB(requiredPerm string) echo.MiddlewareFunc {
 		return func(c echo.Context) error {
 			// Verificar si JWT es requerido - si no, permitir acceso sin validación
 			if !GetJWTRequired() {
-				return next(c)
-			}
-
-			// Permitir bypass por IP para casos de infraestructura confiable.
-			if shouldBypassRequirePermDBByIP(c) {
 				return next(c)
 			}
 
