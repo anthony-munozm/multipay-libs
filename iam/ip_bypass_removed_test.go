@@ -46,6 +46,11 @@ func setupIAMTestEnv(t *testing.T) {
 	t.Setenv("GOOGLE_OIDC_ENABLED", "false")
 	// Even if a stale env var is still deployed, it must have no effect.
 	t.Setenv("IAM_BYPASS_IPS", "10.14.3.6,172.24.35.0/24,172.24.36.0/24,203.0.113.7")
+	// Healthy revocation store with no marks: these tests are about the IP bypass, and an
+	// unreachable store makes the revocation check fail closed (503) on writes.
+	t.Setenv("IAM_REVOCATION_CHECK_ENABLED", "")
+	SetRevocationStore(&fakeRevocationStore{marks: map[string]int64{}})
+	t.Cleanup(func() { SetRevocationStore(nil) })
 }
 
 func signTestToken(t *testing.T, scopes []string) string {

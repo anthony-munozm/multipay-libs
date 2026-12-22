@@ -51,3 +51,7 @@ require (
 	google.golang.org/grpc v1.78.0 // indirect
 	google.golang.org/protobuf v1.36.11 // indirect
 )
+
+// v0.10.86 was tagged from main without the IAM token revocation from v0.10.85
+// (admin-core and public-api do not build with it). Use v0.10.87 or later.
+retract v0.10.86
