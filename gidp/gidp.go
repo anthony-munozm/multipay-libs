@@ -2,6 +2,7 @@ package gidp
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
@@ -9,12 +10,16 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/anthony-munozm/multipay-libs/logger"
+	"golang.org/x/oauth2"
+	"golang.org/x/oauth2/google"
 )
 
 // GIDPUser representa un usuario en Google Identity Platform
@@ -68,6 +73,10 @@ type GIDPClient struct {
 	httpClient               *http.Client
 	enabled                  bool
 	passwordResetURLTemplate string // Template opcional para construir links de reset password (ej: "https://myapp.com/reset-password?oobCode=%s")
+
+	// Credenciales OAuth (ADC) para operaciones administrativas; se crean en el primer uso.
+	tokenSourceMu sync.Mutex
+	tokenSource   oauth2.TokenSource
 }
 
 var GIDPC *GIDPClient
@@ -290,13 +299,18 @@ func (c *GIDPClient) makeRequest(method, endpoint string, body map[string]interf
 		}
 	}
 
-	url := fmt.Sprintf("%s/%s?key=%s", c.serviceURL, endpoint, c.apiKey)
+	requestURL := fmt.Sprintf("%s/%s?key=%s", c.serviceURL, endpoint, c.apiKey)
 
 	// Agregar tenant_id al body si está configurado
 	if c.tenantID != "" && body != nil {
 		body["tenant_id"] = c.tenantID
 	}
 
+	return c.doRequest(method, requestURL, body, nil)
+}
+
+// doRequest ejecuta la petición con retry automático y mapea los errores de GIDP.
+func (c *GIDPClient) doRequest(method, requestURL string, body map[string]interface{}, headers map[string]string) ([]byte, error) {
 	var jsonData []byte
 	var err error
 	if body != nil {
@@ -317,9 +331,9 @@ func (c *GIDPClient) makeRequest(method, endpoint string, body map[string]interf
 	for attempt := 1; attempt <= maxRetries; attempt++ {
 		var req *http.Request
 		if jsonData != nil {
-			req, err = http.NewRequest(method, url, bytes.NewBuffer(jsonData))
+			req, err = http.NewRequest(method, requestURL, bytes.NewBuffer(jsonData))
 		} else {
-			req, err = http.NewRequest(method, url, nil)
+			req, err = http.NewRequest(method, requestURL, nil)
 		}
 		if err != nil {
 			return nil, &GIDPError{
@@ -331,6 +345,9 @@ func (c *GIDPClient) makeRequest(method, endpoint string, body map[string]interf
 
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("User-Agent", "multipay-libs/1.0")
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
 
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
@@ -541,6 +558,102 @@ func (c *GIDPClient) GeneratePasswordResetLink(email string, locale string) (*Pa
 		// Si contiene API_KEY, reemplazarlo con la API key (para compatibilidad con URLs de GIDP)
 		template := strings.ReplaceAll(c.passwordResetURLTemplate, "API_KEY", c.apiKey)
 		response.Link = fmt.Sprintf(template, oobResp.OobCode)
+	}
+
+	return response, nil
+}
+
+// adminAccessToken obtiene un access token con las credenciales por defecto (ADC).
+// En Cloud Run es la cuenta de servicio, que necesita el rol Firebase Authentication Admin.
+func (c *GIDPClient) adminAccessToken() (string, error) {
+	c.tokenSourceMu.Lock()
+	if c.tokenSource == nil {
+		ts, err := google.DefaultTokenSource(context.Background(), "https://www.googleapis.com/auth/cloud-platform")
+		if err != nil {
+			c.tokenSourceMu.Unlock()
+			return "", &GIDPError{
+				Code:    GIDPErrorConfig,
+				Message: fmt.Sprintf("google default credentials not available: %v", err),
+			}
+		}
+		c.tokenSource = ts
+	}
+	ts := c.tokenSource
+	c.tokenSourceMu.Unlock()
+
+	token, err := ts.Token()
+	if err != nil {
+		return "", &GIDPError{
+			Code:        GIDPErrorConfig,
+			Message:     fmt.Sprintf("error getting google access token: %v", err),
+			IsRetryable: true,
+		}
+	}
+	return token.AccessToken, nil
+}
+
+// CreatePasswordResetLink genera un link de reset/set password SIN que Google envíe el correo:
+// quien llama es responsable de entregarlo. El link permite cambiar la contraseña, por lo que
+// nunca debe registrarse en logs ni guardarse.
+// Requiere credenciales de Google (ADC) con el rol Firebase Authentication Admin; la API key no basta.
+func (c *GIDPClient) CreatePasswordResetLink(email string, locale string) (*PasswordResetLinkResponse, error) {
+	if !c.enabled {
+		return nil, &GIDPError{Code: GIDPErrorConfig, Message: "GIDP client is disabled"}
+	}
+
+	accessToken, err := c.adminAccessToken()
+	if err != nil {
+		return nil, err
+	}
+
+	requestURL := fmt.Sprintf("%s/projects/%s", c.serviceURL, url.PathEscape(c.projectID))
+	if c.tenantID != "" {
+		requestURL += "/tenants/" + url.PathEscape(c.tenantID)
+	}
+	requestURL += "/accounts:sendOobCode"
+
+	headers := map[string]string{"Authorization": "Bearer " + accessToken}
+	if locale != "" {
+		headers["X-Firebase-Locale"] = locale
+	}
+
+	responseBody, err := c.doRequest("POST", requestURL, map[string]interface{}{
+		"requestType":   "PASSWORD_RESET",
+		"email":         email,
+		"returnOobLink": true,
+	}, headers)
+	if err != nil {
+		return nil, err
+	}
+
+	var oobResp struct {
+		Email   string `json:"email"`
+		OobLink string `json:"oobLink"`
+	}
+	if err := json.Unmarshal(responseBody, &oobResp); err != nil {
+		return nil, &GIDPError{Code: GIDPErrorUnknown, Message: fmt.Sprintf("error unmarshaling response: %v", err)}
+	}
+
+	link, err := url.Parse(oobResp.OobLink)
+	if err != nil || link.Host == "" {
+		// Sin incluir el valor: podría contener el oobCode.
+		return nil, &GIDPError{Code: GIDPErrorUnknown, Message: "oobLink missing or invalid in response"}
+	}
+	query := link.Query()
+	oobCode := query.Get("oobCode")
+	if locale != "" {
+		query.Set("lang", locale)
+		link.RawQuery = query.Encode()
+	}
+
+	response := &PasswordResetLinkResponse{Email: oobResp.Email, Link: link.String(), OobCode: oobCode}
+
+	// Una página propia tiene prioridad. accounts:resetPassword es un endpoint de API (solo POST),
+	// no una página que se pueda abrir desde un correo.
+	template := c.passwordResetURLTemplate
+	if oobCode != "" && strings.Contains(template, "%s") && !strings.Contains(template, "accounts:resetPassword") {
+		template = strings.ReplaceAll(template, "API_KEY", c.apiKey)
+		response.Link = strings.Replace(template, "%s", url.QueryEscape(oobCode), 1)
 	}
 
 	return response, nil
